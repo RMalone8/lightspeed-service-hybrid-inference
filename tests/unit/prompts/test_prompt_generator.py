@@ -572,3 +572,37 @@ def test_openshift_docs_tool_guidance_without_byok_uses_mandatory_supplement():
     assert "ALWAYS call" in template
     assert "do not rely on memory alone" in template
     assert "domain-specific knowledge" not in template
+
+
+def test_pre_retrieved_context_replaces_docs_tool_guidance():
+    """Pre-retrieved passages tell the model not to search the docs tool."""
+    prompt, _ = GeneratePrompt(
+        query,
+        [],
+        [],
+        "SYS",
+        tool_call=True,
+        mode=QueryMode.ASK,
+        openshift_docs_tool_guidance=True,
+        pre_retrieved_context=True,
+    ).generate_prompt("gpt-4o-mini")
+    template = prompt.messages[0].prompt.template
+    assert "already retrieved" in template
+    assert "already in the context above" in template
+    assert "do not call ``search``" in template
+    assert "OpenShift docs tool:" not in template
+    assert "ALWAYS call" not in template
+
+
+def test_pre_retrieved_context_not_appended_for_troubleshooting():
+    """Pre-retrieval guidance is ask-only."""
+    prompt, _ = GeneratePrompt(
+        query,
+        [],
+        [],
+        "SYS",
+        tool_call=True,
+        mode=QueryMode.TROUBLESHOOTING,
+        pre_retrieved_context=True,
+    ).generate_prompt("gpt-4o-mini")
+    assert "already retrieved" not in prompt.messages[0].prompt.template

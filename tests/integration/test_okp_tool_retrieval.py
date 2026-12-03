@@ -192,3 +192,100 @@ def test_okp_tool_retrieval_without_tool_call_has_no_references(
     assert references == []
     mcp_client.get_tools.assert_awaited_once_with(server_name="rhokp")
     remote_tool.ainvoke.assert_not_awaited()
+
+
+@pytest.mark.parametrize("endpoint", ("/v1/query", "/v1/streaming_query"))
+def test_okp_pre_retrieval_answers_without_a_tool_round(
+    client: TestClient, endpoint: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pre-retrieve docs, suppress the docs tool, and expose citations."""
+    url = (
+        "https://docs.redhat.com/en/documentation/"
+        "openshift_container_platform/4.19/html/virtualization"
+    )
+    settings = OpenShiftDocsMCPSettings(
+        url="https://lightspeed-rhokp.test.svc:8443/mcp",
+        pre_retrieval=True,
+    )
+    config.ols_config.openshift_docs_mcp = settings
+    monkeypatch.setattr(rhokp_mcp, "_RHOKP_SEARCH_TOOLS", {})
+    monkeypatch.setenv("OCP_CLUSTER_VERSION", "4.19.0")
+    monkeypatch.delenv("OLS_ROSA_PRODUCT", raising=False)
+    remote_tool = MagicMock()
+    remote_tool.name = "search"
+    remote_tool.ainvoke = AsyncMock(
+        return_value={
+            "response": {
+                "docs": [
+                    {
+                        "title": "OpenShift Virtualization",
+                        "chunk": "OpenShift Virtualization runs virtual machines.",
+                        "online_source_url": url,
+                    }
+                ]
+            }
+        }
+    )
+    mcp_client = MagicMock()
+    mcp_client.get_tools = AsyncMock(return_value=[remote_tool])
+    config.ols_config.guardrails.tool_result_inspection.enabled = False
+
+    rounds = 0
+
+    async def model_response(
+        *args: object, **kwargs: object
+    ) -> AsyncIterator[AIMessageChunk]:
+        nonlocal rounds
+        rounds += 1
+        yield AIMessageChunk(content="OpenShift Virtualization runs VMs.")
+        yield AIMessageChunk(content="", response_metadata={"finish_reason": "stop"})
+
+    with (
+        patch(
+            "ols.src.query_helpers.docs_summarizer.get_mcp_tools",
+            new_callable=AsyncMock,
+            return_value=[],
+        ),
+        patch(
+            "ols.src.rag_index.rhokp_mcp.MultiServerMCPClient",
+            return_value=mcp_client,
+        ),
+        patch("ols.src.query_helpers.query_helper.load_llm", new=mock_llm_loader(None)),
+        patch(
+            "ols.src.query_helpers.llm_execution_agent.LLMExecutionAgent._invoke_llm",
+            side_effect=model_response,
+        ),
+    ):
+        asyncio.run(initialize_rhokp_mcp(settings))
+        payload = {
+            "conversation_id": suid.get_suid(),
+            "query": "openshift virtualization",
+        }
+        if endpoint == "/v1/streaming_query":
+            payload["media_type"] = constants.MEDIA_TYPE_JSON
+        response = client.post(endpoint, json=payload)
+
+    assert response.status_code == 200
+    if endpoint == "/v1/streaming_query":
+        events = [
+            json.loads(line.removeprefix("data: "))
+            for line in response.text.splitlines()
+            if line.startswith("data: ")
+        ]
+        assert events[-1]["event"] == "end"
+        references = events[-1]["data"]["referenced_documents"]
+    else:
+        references = response.json()["referenced_documents"]
+    assert [(doc["doc_url"], doc["doc_title"]) for doc in references] == [
+        (url, "OpenShift Virtualization")
+    ]
+    assert rounds == 1
+    remote_tool.ainvoke.assert_awaited_once_with(
+        {
+            "query": "openshift virtualization",
+            "products": [
+                {"product": "openshift_container_platform", "versions": ["4.19"]}
+            ],
+            "rows": config.ols_config.openshift_docs_mcp.max_results,
+        }
+    )

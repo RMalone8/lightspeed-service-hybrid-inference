@@ -2352,6 +2352,21 @@ def test_ols_config_openshift_docs_mcp_defaults_max_results():
     )
 
     assert ols_config.openshift_docs_mcp.max_results == 5
+    assert ols_config.openshift_docs_mcp.pre_retrieval is False
+
+
+def test_ols_config_openshift_docs_mcp_parses_pre_retrieval():
+    """Parse the opt-in ask-mode pre-retrieval flag."""
+    ols_config = OLSConfig(
+        {
+            "openshift_docs_mcp": {
+                "url": "https://lightspeed-rhokp.test.svc:8443/mcp",
+                "pre_retrieval": True,
+            }
+        }
+    )
+
+    assert ols_config.openshift_docs_mcp.pre_retrieval is True
 
 
 def test_ols_config_rejects_docs_mcp_max_results_over_mcp_limit():

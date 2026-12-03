@@ -14,6 +14,9 @@ The RAG subsystem augments LLM responses with relevant documentation. OpenShift 
 8. RHOKP results may identify source URLs as `online_source_url`. OLS must provide a `docs_url` alias to the LLM so the existing citation prompt contract remains valid, and must include source URLs and titles in the API's referenced-document metadata.
 9. If an RHOKP search invocation fails after initialization, OLS must return a structured tool error. Product/version filters must not be omitted to recover from the failure.
 10. When the docs MCP is configured, tool calling is enabled even if no generic MCP servers are configured. Ask-mode prompt guidance directs the LLM to ground relevant answers on retrieved passages; the BYOK variant prioritizes relevant customer context and uses product docs as supplementary information.
+11. When `ols_config.openshift_docs_mcp.pre_retrieval` is true, ask-mode requests with no BYOK retriever and no earlier conversation turns must search RHOKP with the redacted question (without attachment bodies) before the first LLM call and inject the passages into the prompt. The `search` tool must not be bound when usable passages are supplied. This is opt-in and defaults to false.
+12. Pre-retrieval must use the same code-enforced product/version filter and `max_results` as the docs tool. Failure to build filters, an uninitialized tool, an MCP error, or zero results must leave the `search` tool bound so the request falls back to the existing tool path. If no passage fits the prompt budget, the tool must also remain bound and the prompt must be recounted with the tool guidance.
+13. Pre-retrieved passages are prompt input: they are charged to `TokenCategory.RAG`, capped by the prompt-side history budget, and included as referenced documents by URL. Follow-up turns keep the docs tool because pre-retrieval searches the current turn only.
 
 ## Behavioral Rules — BYOK Retrieval (Customer Content)
 
@@ -47,6 +50,7 @@ The RAG subsystem augments LLM responses with relevant documentation. OpenShift 
 
 - `ols_config.openshift_docs_mcp.url` — HTTPS endpoint for the dedicated RHOKP MCP server.
 - `ols_config.openshift_docs_mcp.max_results` — Maximum number of results sent as `rows` (default 5, range 1–20).
+- `ols_config.openshift_docs_mcp.pre_retrieval` — Opt-in (default false) ask-mode search before the first LLM call; supplies passages instead of binding the docs tool.
 - `OCP_CLUSTER_VERSION` — Cluster version used to derive the OpenShift product filter.
 - `OLS_ROSA_PRODUCT` — Optional ROSA product name added to the product filter.
 

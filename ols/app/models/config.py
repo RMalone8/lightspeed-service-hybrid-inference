@@ -1113,6 +1113,14 @@ class OpenShiftDocsMCPSettings(BaseModel):
         le=20,
         description="Maximum search results to request from RHOKP MCP (up to 20).",
     )
+    pre_retrieval: bool = Field(
+        default=False,
+        description=(
+            "In ask mode, search RHOKP before the first LLM call and answer from "
+            "the retrieved passages instead of spending a round on the docs tool. "
+            "Falls back to the docs tool when retrieval returns no usable passages."
+        ),
+    )
 
 
 class UserDataCollection(BaseModel):

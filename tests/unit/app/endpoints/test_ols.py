@@ -677,6 +677,34 @@ def test_generate_response_passes_mode_to_summarizer():
 
 
 @pytest.mark.usefixtures("_load_config")
+def test_generate_response_passes_query_without_attachments_to_summarizer():
+    """Pass the attachment-free question through for pre-retrieval search."""
+    with (
+        patch(
+            "ols.src.query_helpers.docs_summarizer.DocsSummarizer.__init__",
+            return_value=None,
+        ) as mock_init,
+        patch(
+            "ols.src.query_helpers.docs_summarizer.DocsSummarizer.create_response",
+            return_value=SummarizerResponse("response", [], False, token_counter=None),
+        ),
+    ):
+        conversation_id = suid.get_suid()
+        llm_request = LLMRequest(query="question with attachment body")
+        previous_input: list = []
+
+        ols.generate_response(
+            conversation_id,
+            llm_request,
+            previous_input,
+            query_without_attachments="question without attachment body",
+        )
+
+        _, kwargs = mock_init.call_args
+        assert kwargs.get("pre_retrieval_query") == ("question without attachment body")
+
+
+@pytest.mark.usefixtures("_load_config")
 def test_generate_response_without_rag_index():
     """Test generate_response when no RAG index is configured."""
     mock_response = "Kubernetes is a container orchestration platform."

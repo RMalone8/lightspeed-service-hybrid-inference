@@ -1,6 +1,7 @@
 """Unit tests for DocsSummarizer PR2 class."""
 
 import logging
+from types import SimpleNamespace
 from typing import ClassVar
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
@@ -32,6 +33,7 @@ from ols.src.query_helpers.docs_summarizer import (  # noqa: E402
     DocsSummarizer,
     QueryHelper,
 )
+from ols.src.rag_index.rhokp_mcp import RHOKPDocument  # noqa: E402
 from ols.src.tools.tool_result_inspection import (  # noqa: E402
     ToolResultInspectionError,
 )
@@ -1049,3 +1051,353 @@ def test_classifier_reasoning_configuration_is_stripped() -> None:
     assert vertex_model.model_kwargs == {}
     assert bedrock_model.additional_model_request_fields == {}
     assert untouched.temperature == 0.7
+
+
+def _docs_mcp_settings(*, pre_retrieval: bool) -> OpenShiftDocsMCPSettings:
+    """Build dedicated docs MCP settings for pre-retrieval tests."""
+    return OpenShiftDocsMCPSettings(
+        url="https://lightspeed-rhokp.test.svc:8443/mcp",
+        pre_retrieval=pre_retrieval,
+    )
+
+
+def _fake_docs_tool() -> SimpleNamespace:
+    """Return a JSON-serializable stand-in for the docs StructuredTool."""
+    return SimpleNamespace(name="search", description="docs", args={})
+
+
+def _enlarge_token_budget(summarizer: DocsSummarizer) -> None:
+    """Give pre-retrieval tests room for the docs prompt supplements."""
+    summarizer._tracker = TokenBudgetTracker(
+        token_handler=TokenHandler(),
+        context_window_size=6000,
+        max_response_tokens=500,
+        max_tool_tokens=500,
+        round_cap_fraction=0.6,
+    )
+
+
+def _capture_prompt() -> tuple[dict[str, str], object]:
+    """Return a store and a fake ``_invoke_llm`` that records the system prompt."""
+    captured: dict[str, str] = {}
+
+    async def fake_invoke(messages, llm_input_values, *args: object, **kwargs: object):
+        captured["prompt"] = messages.format_messages(**llm_input_values)[0].content
+        yield AIMessageChunk(
+            content="answer", response_metadata={"finish_reason": "stop"}
+        )
+
+    return captured, fake_invoke
+
+
+def test_pre_retrieved_to_rag_chunks_skips_oversized_and_keeps_smaller() -> None:
+    """An oversized passage is skipped without blocking a later smaller one."""
+    summarizer = DocsSummarizer(llm_loader=mock_llm_loader(None))
+    summarizer._tracker = TokenBudgetTracker(
+        token_handler=TokenHandler(),
+        context_window_size=1200,
+        max_response_tokens=100,
+        max_tool_tokens=100,
+        round_cap_fraction=0.6,
+    )
+    oversized = RHOKPDocument(
+        text="oversized " * 2000,
+        doc_url="https://docs.redhat.com/oversized",
+        doc_title="Oversized",
+    )
+    small = RHOKPDocument(
+        text="Small passage.",
+        doc_url="https://docs.redhat.com/small",
+        doc_title="Small",
+    )
+
+    chunks = summarizer._pre_retrieved_to_rag_chunks([oversized, small])
+
+    assert [chunk.doc_url for chunk in chunks] == ["https://docs.redhat.com/small"]
+    assert summarizer._tracker.usage(TokenCategory.RAG) > 0
+
+
+def test_pre_retrieval_injects_passages_and_suppresses_docs_tool() -> None:
+    """Pre-retrieval supplies passages and does not bind the docs tool."""
+    settings = _docs_mcp_settings(pre_retrieval=True)
+    document = RHOKPDocument(
+        text="Live migration is supported.",
+        doc_url="https://docs.redhat.com/virtualization",
+        doc_title="Virtualization",
+        score=0.9,
+    )
+    captured, fake_invoke = _capture_prompt()
+
+    with (
+        patch.object(config.ols_config, "openshift_docs_mcp", settings),
+        patch(
+            "ols.src.query_helpers.docs_summarizer.initialize_rhokp_mcp",
+            new_callable=AsyncMock,
+        ),
+        patch(
+            "ols.src.query_helpers.docs_summarizer.search_openshift_docs",
+            new_callable=AsyncMock,
+            return_value=[document],
+        ) as mock_search,
+        patch(
+            "ols.src.query_helpers.docs_summarizer.get_mcp_tools",
+            new_callable=AsyncMock,
+            return_value=[],
+        ),
+        patch(
+            "ols.src.query_helpers.docs_summarizer.get_openshift_docs_tool"
+        ) as mock_docs_tool,
+        patch(
+            "ols.src.query_helpers.llm_execution_agent.LLMExecutionAgent._invoke_llm",
+            side_effect=fake_invoke,
+        ),
+    ):
+        summarizer = DocsSummarizer(
+            llm_loader=mock_llm_loader(None),
+            pre_retrieval_query="clean question",
+        )
+        _enlarge_token_budget(summarizer)
+        summary = summarizer.create_response("clean question with attachment")
+
+    mock_search.assert_awaited_once_with(settings, "clean question")
+    mock_docs_tool.assert_not_called()
+    assert [chunk.doc_url for chunk in summary.rag_chunks] == [
+        "https://docs.redhat.com/virtualization"
+    ]
+    assert 'From document "Virtualization"' in captured["prompt"]
+    assert "Live migration is supported." in captured["prompt"]
+    assert "already retrieved" in captured["prompt"]
+    assert "OpenShift docs tool:" not in captured["prompt"]
+
+
+def test_pre_retrieval_falls_back_to_docs_tool_when_no_passages() -> None:
+    """Keep the docs tool bound when RHOKP returns no usable passages."""
+    settings = _docs_mcp_settings(pre_retrieval=True)
+    docs_tool = _fake_docs_tool()
+    captured, fake_invoke = _capture_prompt()
+
+    with (
+        patch.object(config.ols_config, "openshift_docs_mcp", settings),
+        patch(
+            "ols.src.query_helpers.docs_summarizer.initialize_rhokp_mcp",
+            new_callable=AsyncMock,
+        ),
+        patch(
+            "ols.src.query_helpers.docs_summarizer.search_openshift_docs",
+            new_callable=AsyncMock,
+            return_value=[],
+        ) as mock_search,
+        patch(
+            "ols.src.query_helpers.docs_summarizer.get_mcp_tools",
+            new_callable=AsyncMock,
+            return_value=[],
+        ),
+        patch(
+            "ols.src.query_helpers.docs_summarizer.get_openshift_docs_tool",
+            return_value=docs_tool,
+        ) as mock_docs_tool,
+        patch(
+            "ols.src.query_helpers.llm_execution_agent.LLMExecutionAgent._invoke_llm",
+            side_effect=fake_invoke,
+        ),
+    ):
+        summarizer = DocsSummarizer(llm_loader=mock_llm_loader(None))
+        _enlarge_token_budget(summarizer)
+        summary = summarizer.create_response("question")
+
+    mock_search.assert_awaited_once_with(settings, "question")
+    mock_docs_tool.assert_called_once_with(settings)
+    assert summary.rag_chunks == []
+    assert summarizer._docs_tool_suppressed is False
+    assert "OpenShift docs tool:" in captured["prompt"]
+
+
+def test_pre_retrieval_falls_back_when_passages_exceed_prompt_budget() -> None:
+    """Keep the docs tool bound when no passage fits the prompt budget."""
+    settings = _docs_mcp_settings(pre_retrieval=True)
+    document = RHOKPDocument(
+        text="passage " * 50_000,
+        doc_url="https://docs.redhat.com/large",
+        doc_title="Large document",
+    )
+    docs_tool = _fake_docs_tool()
+    captured, fake_invoke = _capture_prompt()
+
+    with (
+        patch.object(config.ols_config, "openshift_docs_mcp", settings),
+        patch(
+            "ols.src.query_helpers.docs_summarizer.initialize_rhokp_mcp",
+            new_callable=AsyncMock,
+        ),
+        patch(
+            "ols.src.query_helpers.docs_summarizer.search_openshift_docs",
+            new_callable=AsyncMock,
+            return_value=[document],
+        ),
+        patch(
+            "ols.src.query_helpers.docs_summarizer.get_mcp_tools",
+            new_callable=AsyncMock,
+            return_value=[],
+        ),
+        patch(
+            "ols.src.query_helpers.docs_summarizer.get_openshift_docs_tool",
+            return_value=docs_tool,
+        ) as mock_docs_tool,
+        patch(
+            "ols.src.query_helpers.llm_execution_agent.LLMExecutionAgent._invoke_llm",
+            side_effect=fake_invoke,
+        ),
+    ):
+        summarizer = DocsSummarizer(llm_loader=mock_llm_loader(None))
+        summarizer._tracker = TokenBudgetTracker(
+            token_handler=TokenHandler(),
+            context_window_size=6000,
+            max_response_tokens=500,
+            max_tool_tokens=500,
+            round_cap_fraction=0.6,
+        )
+        summary = summarizer.create_response("question")
+
+    mock_docs_tool.assert_called_once_with(settings)
+    assert summary.rag_chunks == []
+    assert summarizer._docs_tool_suppressed is False
+    assert "OpenShift docs tool:" in captured["prompt"]
+
+
+def test_pre_retrieval_disabled_by_default_binds_docs_tool() -> None:
+    """The opt-in flag defaults off, so the docs tool remains bound."""
+    settings = _docs_mcp_settings(pre_retrieval=False)
+    docs_tool = _fake_docs_tool()
+    _, fake_invoke = _capture_prompt()
+
+    with (
+        patch.object(config.ols_config, "openshift_docs_mcp", settings),
+        patch(
+            "ols.src.query_helpers.docs_summarizer.initialize_rhokp_mcp",
+            new_callable=AsyncMock,
+        ),
+        patch(
+            "ols.src.query_helpers.docs_summarizer.search_openshift_docs",
+            new_callable=AsyncMock,
+        ) as mock_search,
+        patch(
+            "ols.src.query_helpers.docs_summarizer.get_mcp_tools",
+            new_callable=AsyncMock,
+            return_value=[],
+        ),
+        patch(
+            "ols.src.query_helpers.docs_summarizer.get_openshift_docs_tool",
+            return_value=docs_tool,
+        ) as mock_docs_tool,
+        patch(
+            "ols.src.query_helpers.llm_execution_agent.LLMExecutionAgent._invoke_llm",
+            side_effect=fake_invoke,
+        ),
+    ):
+        summarizer = DocsSummarizer(llm_loader=mock_llm_loader(None))
+        _enlarge_token_budget(summarizer)
+        summarizer.create_response("question")
+
+    mock_search.assert_not_awaited()
+    mock_docs_tool.assert_called_once_with(settings)
+
+
+def test_pre_retrieval_skipped_in_troubleshooting_mode() -> None:
+    """Troubleshooting mode keeps cluster tools and never pre-retrieves docs."""
+    settings = _docs_mcp_settings(pre_retrieval=True)
+
+    with patch.object(config.ols_config, "openshift_docs_mcp", settings):
+        summarizer = DocsSummarizer(
+            llm_loader=mock_llm_loader(None),
+            mode=QueryMode.TROUBLESHOOTING,
+        )
+
+    assert summarizer._pre_retrieval_enabled is False
+
+
+def test_pre_retrieval_skipped_for_follow_up_turn() -> None:
+    """Follow-ups keep the history-aware docs tool instead of pre-retrieving."""
+    settings = _docs_mcp_settings(pre_retrieval=True)
+    docs_tool = _fake_docs_tool()
+    _, fake_invoke = _capture_prompt()
+    cache = MagicMock()
+    cache.get.return_value = [
+        CacheEntry(
+            query=HumanMessage("previous question"),
+            response=AIMessage("previous answer"),
+        )
+    ]
+
+    with (
+        patch.object(config, "_conversation_cache", cache),
+        patch.object(config.ols_config, "openshift_docs_mcp", settings),
+        patch(
+            "ols.src.query_helpers.docs_summarizer.initialize_rhokp_mcp",
+            new_callable=AsyncMock,
+        ),
+        patch(
+            "ols.src.query_helpers.docs_summarizer.search_openshift_docs",
+            new_callable=AsyncMock,
+        ) as mock_search,
+        patch(
+            "ols.src.query_helpers.docs_summarizer.get_mcp_tools",
+            new_callable=AsyncMock,
+            return_value=[],
+        ),
+        patch(
+            "ols.src.query_helpers.docs_summarizer.get_openshift_docs_tool",
+            return_value=docs_tool,
+        ) as mock_docs_tool,
+        patch(
+            "ols.src.query_helpers.llm_execution_agent.LLMExecutionAgent._invoke_llm",
+            side_effect=fake_invoke,
+        ),
+    ):
+        summarizer = DocsSummarizer(llm_loader=mock_llm_loader(None))
+        _enlarge_token_budget(summarizer)
+        summarizer.create_response(
+            "how do I do that",
+            user_id="user",
+            conversation_id="conversation",
+        )
+
+    mock_search.assert_not_awaited()
+    mock_docs_tool.assert_called_once_with(settings)
+
+
+def test_pre_retrieval_skipped_when_byok_retriever_is_supplied() -> None:
+    """BYOK retrieval keeps the docs tool and does not pre-retrieve docs."""
+    settings = _docs_mcp_settings(pre_retrieval=True)
+    docs_tool = _fake_docs_tool()
+    _, fake_invoke = _capture_prompt()
+
+    with (
+        patch.object(config.ols_config, "openshift_docs_mcp", settings),
+        patch(
+            "ols.src.query_helpers.docs_summarizer.initialize_rhokp_mcp",
+            new_callable=AsyncMock,
+        ),
+        patch(
+            "ols.src.query_helpers.docs_summarizer.search_openshift_docs",
+            new_callable=AsyncMock,
+        ) as mock_search,
+        patch(
+            "ols.src.query_helpers.docs_summarizer.get_mcp_tools",
+            new_callable=AsyncMock,
+            return_value=[],
+        ),
+        patch(
+            "ols.src.query_helpers.docs_summarizer.get_openshift_docs_tool",
+            return_value=docs_tool,
+        ) as mock_docs_tool,
+        patch(
+            "ols.src.query_helpers.llm_execution_agent.LLMExecutionAgent._invoke_llm",
+            side_effect=fake_invoke,
+        ),
+    ):
+        summarizer = DocsSummarizer(llm_loader=mock_llm_loader(None))
+        _enlarge_token_budget(summarizer)
+        summarizer.create_response("question", MockRetriever())
+
+    mock_search.assert_not_awaited()
+    mock_docs_tool.assert_called_once_with(settings)

@@ -77,7 +77,7 @@ The YAML file has four top-level sections:
 | `ols_config.skills` | object | none | Skills directory and matching config | see what/skills.md |
 | `ols_config.quota_handlers` | object | none | Quota limiter storage, scheduler, and limiters | see what/quota.md |
 | `ols_config.reference_content` | object | none | RAG index paths and embeddings model | see what/rag.md |
-| `ols_config.openshift_docs_mcp` | object | none | Dedicated RHOKP MCP endpoint and result limit for OpenShift docs search | see what/rag.md |
+| `ols_config.openshift_docs_mcp` | object | none | Dedicated RHOKP MCP endpoint, result limit, and opt-in ask-mode pre-retrieval for OpenShift docs search | see what/rag.md |
 | `ols_config.system_prompt_path` | string | none | Path to file containing custom system prompt | -- |
 | `ols_config.history_compression_enabled` | bool | true | Toggle conversation history compression | -- |
 | `ols_config.max_iterations` | int | mode-dependent | Tool-calling loop iteration cap (ask=5, troubleshooting=35) | -- |

@@ -6,6 +6,7 @@ import logging
 import os
 import re
 from collections.abc import Iterator
+from dataclasses import dataclass
 from typing import Any, TypedDict
 
 from langchain_core.tools import BaseTool
@@ -24,6 +25,25 @@ class ProductFilter(TypedDict):
 
     product: str
     versions: list[str]
+
+
+@dataclass(frozen=True)
+class RHOKPDocument:
+    """One documentation passage returned by RHOKP search."""
+
+    text: str
+    doc_url: str
+    doc_title: str
+    score: float | None = None
+
+
+class RHOKPSearchError(Exception):
+    """RHOKP search could not run."""
+
+    def __init__(self, detail: str) -> None:
+        """Store the tool error detail used in the model-visible error payload."""
+        super().__init__(detail)
+        self.detail = detail
 
 
 _VERSION_PATTERN = re.compile(r"\s*(\d+)\.(\d+)(?:\.\d+)?\s*")
@@ -164,6 +184,104 @@ def _referenced_documents(result: Any) -> list[RagChunk]:
     return references
 
 
+def _document_text(item: dict[str, Any]) -> str:
+    """Return the passage text from an RHOKP/Solr document."""
+    for key in ("chunk", "text"):
+        text = item.get(key)
+        if isinstance(text, str) and text.strip():
+            return text
+    return ""
+
+
+def _documents_from_result(result: Any) -> list[RHOKPDocument]:
+    """Map RHOKP search output to documentation passages.
+
+    RHOKP returns Solr documents under ``response.docs``; test and proxy
+    layers may wrap the same documents in ``results`` or return them as a JSON
+    string. Walk every decoded value and keep dicts that carry passage text and
+    a title or URL, which excludes MCP text content blocks.
+    """
+    documents: list[RHOKPDocument] = []
+    seen: set[tuple[str, str]] = set()
+    for item in _iter_json_values(result):
+        text = _document_text(item)
+        if not text:
+            continue
+        raw_title = item.get("title") or item.get("doc_title")
+        raw_url = item.get("online_source_url") or item.get("docs_url")
+        doc_title = raw_title if isinstance(raw_title, str) else ""
+        doc_url = raw_url if isinstance(raw_url, str) else ""
+        if not (doc_title or doc_url):
+            continue
+        key = (doc_url, text)
+        if key in seen:
+            continue
+        seen.add(key)
+        raw_score = item.get("score")
+        score = (
+            float(raw_score)
+            if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool)
+            else None
+        )
+        documents.append(
+            RHOKPDocument(
+                text=text,
+                doc_url=doc_url,
+                doc_title=doc_title or "unknown",
+                score=score,
+            )
+        )
+    return documents
+
+
+async def _invoke_search(settings: OpenShiftDocsMCPSettings, query: str) -> Any:
+    """Call the cached RHOKP search tool with code-enforced cluster filters.
+
+    Raises:
+        RHOKPSearchError: when filters cannot be built, the tool is not
+            initialized, or the MCP search call fails.
+    """
+    products = _product_filters()
+    if products is None:
+        raise RHOKPSearchError("cluster_version_unavailable")
+
+    search_tool = _RHOKP_SEARCH_TOOLS.get(str(settings.url))
+    if search_tool is None:
+        raise RHOKPSearchError("mcp_not_initialized")
+
+    try:
+        return await search_tool.ainvoke(
+            {
+                "query": query,
+                "products": products,
+                "rows": settings.max_results,
+            }
+        )
+    except Exception as error:
+        logger.exception("RHOKP MCP search failed")
+        raise RHOKPSearchError("mcp_search_failed") from error
+
+
+async def search_openshift_docs(
+    settings: OpenShiftDocsMCPSettings, query: str
+) -> list[RHOKPDocument]:
+    """Search RHOKP for passages to inject before the first LLM call.
+
+    Uses the same product/version filters and result limit as the docs tool.
+    Returns an empty list when retrieval fails or has no usable passages, so
+    the caller can fall back to the docs tool without failing the request.
+    """
+    try:
+        result = await _invoke_search(settings, query)
+    except RHOKPSearchError as error:
+        logger.warning("RHOKP pre-retrieval skipped: %s", error.detail)
+        return []
+
+    documents = _documents_from_result(result)[: settings.max_results]
+    logger.info("RHOKP pre-retrieval returned %d document(s)", len(documents))
+    return documents
+
+
 def get_openshift_docs_tool(settings: OpenShiftDocsMCPSettings) -> StructuredTool:
     """Create the local docs tool backed by RHOKP's built-in MCP search tool."""
     tool_refs: list[StructuredTool] = []
@@ -172,48 +290,15 @@ def get_openshift_docs_tool(settings: OpenShiftDocsMCPSettings) -> StructuredToo
         query: str,
     ) -> list[dict[str, str]] | tuple[list[dict[str, str]], dict[str, Any]]:
         """Call RHOKP search with code-enforced cluster filters."""
-        products = _product_filters()
-        if products is None:
-            return [
-                {
-                    "text": json.dumps(
-                        {
-                            "error": "documentation_search_failed",
-                            "detail": "cluster_version_unavailable",
-                        }
-                    )
-                }
-            ]
-
-        search_tool = _RHOKP_SEARCH_TOOLS.get(str(settings.url))
-        if search_tool is None:
-            return [
-                {
-                    "text": json.dumps(
-                        {
-                            "error": "documentation_search_failed",
-                            "detail": "mcp_not_initialized",
-                        }
-                    )
-                }
-            ]
-
         try:
-            result = await search_tool.ainvoke(
-                {
-                    "query": query,
-                    "products": products,
-                    "rows": settings.max_results,
-                }
-            )
-        except Exception:
-            logger.exception("OpenShift docs tool: RHOKP MCP search failed")
+            result = await _invoke_search(settings, query)
+        except RHOKPSearchError as error:
             return [
                 {
                     "text": json.dumps(
                         {
                             "error": "documentation_search_failed",
-                            "detail": "mcp_search_failed",
+                            "detail": error.detail,
                         }
                     )
                 }

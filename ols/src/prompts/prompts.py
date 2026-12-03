@@ -128,6 +128,15 @@ If the tool is used, grounded answers (passages from ``search``):
 * If the answer is not based on such passages, stay concise per the general style rules above.
 """
 
+OPENSHIFT_DOCS_PRE_RETRIEVED_SUPPLEMENT = """
+OpenShift documentation context (already retrieved):
+* Documentation passages for this question are already in the context above. The documentation search tool is not available for this request and no search is needed.
+* Answer the question directly from those passages; do not call ``search`` and do not describe a plan to search the documentation. Other tools remain available when the task needs them.
+* When you use a passage, cite its document title and URL from the passage header. Never invent documentation URLs.
+* If the passages do not answer the question, say so in one sentence, then you may use general knowledge.
+* Bullets or numbered steps are allowed so passage detail is not dropped for brevity. Keep concrete details from passages (manifests, ``oc`` commands, console paths).
+"""
+
 TROUBLESHOOTING_SYSTEM_INSTRUCTION = """# ROLE
 You are "OpenShift Lightspeed", an AI assistant specializing in OpenShift troubleshooting and diagnostics.
 

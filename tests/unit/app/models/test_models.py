@@ -644,6 +644,18 @@ def test_ref_docs_from_rag_chunks():
     assert ref_docs == expected
 
 
+def test_ref_docs_from_rag_chunks_skips_chunks_without_url():
+    """Chunks without a source URL are not exposed as citations."""
+    ref_docs = ReferencedDocument.from_rag_chunks(
+        [
+            RagChunk("text without source", "", "No URL"),
+            RagChunk("text with source", "url1", "title1"),
+        ]
+    )
+
+    assert ref_docs == [ReferencedDocument(doc_url="url1", doc_title="title1")]
+
+
 def test_message_encoder_human_message():
     """Test encoding Human message into string containing JSON representation."""
     msg = HumanMessage(content="Hello")

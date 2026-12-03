@@ -117,6 +117,7 @@ ols_config:
   openshift_docs_mcp:
     url: "https://lightspeed-rhokp.<namespace>.svc:8443/mcp"
     max_results: 5
+    pre_retrieval: false   # opt-in; ask mode only
 ```
 
 The URL must use HTTPS and include a host. ``max_results`` defaults to 5 and can be set from 1 to
@@ -130,6 +131,25 @@ Pyroscope path starts Uvicorn first, the first tool resolution performs discover
 version filters come from cluster configuration rather than the LLM. If the cluster version is
 missing or invalid, the search fails closed. OLS passes ``max_results`` as the MCP tool's ``rows``
 argument.
+
+``pre_retrieval`` (default ``false``) makes OLS search RHOKP with the user's redacted question,
+without attachment bodies, before the first LLM call and inject the passages into the prompt.
+This removes the model round spent deciding to call the docs tool and does not guarantee a
+single-round response, because history compression or a selected skill's support-file tool can
+still add model calls. It is opt-in and ask-mode only.
+
+The feature is inert unless ``openshift_docs_mcp`` is configured, the request is
+``QueryMode.ASK``, no ``rag_retriever`` (BYOK) is supplied, and the conversation has no earlier
+turns. The first-turn restriction exists because pre-retrieval searches with the current turn's
+text only; a follow-up such as "how do I do that?" would be grounded on unrelated passages, so
+follow-ups keep the docs tool and its history-aware search.
+
+When retrieval returns no passages, or none of the passages fit the prompt budget, the docs tool
+stays bound and the request uses the existing tool path. Search uses the same code-enforced
+product/version filter and ``max_results`` as the tool. Retrieved passages are prompt input, so
+they are charged to ``TokenCategory.RAG`` and capped by the prompt-side ``history_budget``. The
+answer prompt still receives the full query, including attachment bodies; only the RHOKP search
+uses the attachment-free question.
 
 Local FAISS indexes under ``reference_content`` remain for BYOK
 (user-supplied) content only.

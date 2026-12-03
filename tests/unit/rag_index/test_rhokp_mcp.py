@@ -10,8 +10,10 @@ from ols.app.models.config import OpenShiftDocsMCPSettings
 from ols.app.models.models import RagChunk
 from ols.src.rag_index import rhokp_mcp
 from ols.src.rag_index.rhokp_mcp import (
+    RHOKPDocument,
     get_openshift_docs_tool,
     initialize_rhokp_mcp,
+    search_openshift_docs,
 )
 
 
@@ -165,3 +167,210 @@ async def test_docs_tool_fails_closed_for_invalid_cluster_version(
             )
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_search_openshift_docs_maps_solr_docs_with_enforced_filters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Map RHOKP ``response.docs`` to passages using the code-enforced filter."""
+    monkeypatch.setenv("OCP_CLUSTER_VERSION", "4.19.0")
+    monkeypatch.setenv("OLS_ROSA_PRODUCT", "rosa_product")
+    remote_tool = MagicMock()
+    remote_tool.name = "search"
+    remote_tool.ainvoke = AsyncMock(
+        return_value={
+            "response": {
+                "numFound": 4,
+                "docs": [
+                    {
+                        "chunk": "Live migration documentation.",
+                        "title": "Virtualization",
+                        "online_source_url": "https://docs.redhat.com/virtualization",
+                        "score": 1.5,
+                    },
+                    {
+                        "chunk": "   ",
+                        "title": "Empty passage",
+                        "online_source_url": "https://docs.redhat.com/empty",
+                    },
+                    {
+                        "title": "No text",
+                        "online_source_url": "https://docs.redhat.com/no-text",
+                    },
+                    {"chunk": "No title or URL"},
+                ],
+            }
+        }
+    )
+    mcp_client = MagicMock()
+    mcp_client.get_tools = AsyncMock(return_value=[remote_tool])
+
+    with patch(
+        "ols.src.rag_index.rhokp_mcp.MultiServerMCPClient",
+        return_value=mcp_client,
+    ):
+        settings = OpenShiftDocsMCPSettings(
+            url="https://lightspeed-rhokp.test.svc:8443/mcp",
+            max_results=12,
+        )
+        await initialize_rhokp_mcp(settings)
+        documents = await search_openshift_docs(settings, "live migration")
+
+    remote_tool.ainvoke.assert_awaited_once_with(
+        {
+            "query": "live migration",
+            "products": [
+                {"product": "openshift_container_platform", "versions": ["4.19"]},
+                {"product": "rosa_product", "versions": ["4.19"]},
+            ],
+            "rows": 12,
+        }
+    )
+    assert documents == [
+        RHOKPDocument(
+            text="Live migration documentation.",
+            doc_url="https://docs.redhat.com/virtualization",
+            doc_title="Virtualization",
+            score=1.5,
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_search_openshift_docs_reads_json_string_results(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Accept the test/proxy ``results`` shape wrapped in a JSON string."""
+    monkeypatch.setenv("OCP_CLUSTER_VERSION", "4.19.0")
+    response = json.dumps(
+        {
+            "results": [
+                {
+                    "title": "Virtualization",
+                    "text": "Live migration documentation.",
+                    "online_source_url": "https://docs.redhat.com/virtualization",
+                }
+            ]
+        }
+    )
+    remote_tool = MagicMock()
+    remote_tool.name = "search"
+    remote_tool.ainvoke = AsyncMock(return_value=response)
+    mcp_client = MagicMock()
+    mcp_client.get_tools = AsyncMock(return_value=[remote_tool])
+
+    with patch(
+        "ols.src.rag_index.rhokp_mcp.MultiServerMCPClient",
+        return_value=mcp_client,
+    ):
+        settings = OpenShiftDocsMCPSettings(
+            url="https://lightspeed-rhokp.test.svc:8443/mcp"
+        )
+        await initialize_rhokp_mcp(settings)
+        documents = await search_openshift_docs(settings, "live migration")
+
+    assert documents == [
+        RHOKPDocument(
+            text="Live migration documentation.",
+            doc_url="https://docs.redhat.com/virtualization",
+            doc_title="Virtualization",
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_search_openshift_docs_caps_documents_at_max_results(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Do not exceed the configured result limit even if RHOKP returns more."""
+    monkeypatch.setenv("OCP_CLUSTER_VERSION", "4.19.0")
+    remote_tool = MagicMock()
+    remote_tool.name = "search"
+    remote_tool.ainvoke = AsyncMock(
+        return_value={
+            "results": [
+                {"chunk": f"passage {index}", "title": f"Doc {index}"}
+                for index in range(3)
+            ]
+        }
+    )
+    mcp_client = MagicMock()
+    mcp_client.get_tools = AsyncMock(return_value=[remote_tool])
+
+    with patch(
+        "ols.src.rag_index.rhokp_mcp.MultiServerMCPClient",
+        return_value=mcp_client,
+    ):
+        settings = OpenShiftDocsMCPSettings(
+            url="https://lightspeed-rhokp.test.svc:8443/mcp",
+            max_results=2,
+        )
+        await initialize_rhokp_mcp(settings)
+        documents = await search_openshift_docs(settings, "query")
+
+    assert [document.text for document in documents] == ["passage 0", "passage 1"]
+
+
+@pytest.mark.asyncio
+async def test_search_openshift_docs_fails_closed_for_invalid_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Return no passages without calling RHOKP when the version is invalid."""
+    monkeypatch.setenv("OCP_CLUSTER_VERSION", "unknown")
+    remote_tool = MagicMock()
+    remote_tool.name = "search"
+    remote_tool.ainvoke = AsyncMock()
+    mcp_client = MagicMock()
+    mcp_client.get_tools = AsyncMock(return_value=[remote_tool])
+
+    with patch(
+        "ols.src.rag_index.rhokp_mcp.MultiServerMCPClient",
+        return_value=mcp_client,
+    ):
+        settings = OpenShiftDocsMCPSettings(
+            url="https://lightspeed-rhokp.test.svc:8443/mcp"
+        )
+        await initialize_rhokp_mcp(settings)
+        documents = await search_openshift_docs(settings, "query")
+
+    assert documents == []
+    remote_tool.ainvoke.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_search_openshift_docs_returns_empty_when_not_initialized(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Return no passages so the caller can fall back to the docs tool."""
+    monkeypatch.setenv("OCP_CLUSTER_VERSION", "4.19.0")
+    settings = OpenShiftDocsMCPSettings(
+        url="https://lightspeed-rhokp.test.svc:8443/mcp"
+    )
+
+    assert await search_openshift_docs(settings, "query") == []
+
+
+@pytest.mark.asyncio
+async def test_search_openshift_docs_returns_empty_on_mcp_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Swallow MCP search failures and return no passages."""
+    monkeypatch.setenv("OCP_CLUSTER_VERSION", "4.19.0")
+    remote_tool = MagicMock()
+    remote_tool.name = "search"
+    remote_tool.ainvoke = AsyncMock(side_effect=ConnectionError("boom"))
+    mcp_client = MagicMock()
+    mcp_client.get_tools = AsyncMock(return_value=[remote_tool])
+
+    with patch(
+        "ols.src.rag_index.rhokp_mcp.MultiServerMCPClient",
+        return_value=mcp_client,
+    ):
+        settings = OpenShiftDocsMCPSettings(
+            url="https://lightspeed-rhokp.test.svc:8443/mcp"
+        )
+        await initialize_rhokp_mcp(settings)
+        documents = await search_openshift_docs(settings, "query")
+
+    assert documents == []
